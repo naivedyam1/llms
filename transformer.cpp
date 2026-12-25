@@ -13,6 +13,7 @@ vector<vector<double>> FFN_encoder_biases, FFN_decoder_biases;
 vector<double> linear_bias;
 vector<vector<double>> linear_weights;
 vector<double> layer_norm_scale, layer_norm_shift;
+vector<vector<vector<double>>> adam_m, adam_v, grad, eta, theta;
 
 
 //Linear Algebra
@@ -46,6 +47,29 @@ vector<vector<double>> matrix_transpose(vector<vector<double>> m){
         }
     }
     return res;
+}
+
+vector<vector<double>> matrix_add(vector<vector<double>> m1, vector<vector<double>> m2){
+    if(m1.size() != m2.size() && m1[0].size() != m2[0].size()){
+        cout<<"Invalid shapes"<<endl;
+        return {{-1}};
+    }
+    vector<vector<double>> res(m1.size(), vector<double>(m1[0].size(), 0));
+    for(int i = 0; i < m1.size(); i++){
+        for(int j = 0; j < m2.size(); j++){
+            res[i][j] = m1[i][j] + m2[i][j];
+        }
+    }
+    return res;
+}
+
+vector<vector<double>> mat_scalar_mul(double a, vector<vector<double>> m){
+    for(int i = 0; i < m.size(); i++){
+        for(int j = 0; j < m[0].size(); j++){
+            m[i][j] += a;
+        }
+    }
+    return m;
 }
 
 vector<vector<double>> matmul(vector<vector<double>> a, vector<vector<double>> b){
@@ -277,6 +301,32 @@ double cross_entropy_loss(vector<double> next_token_probablities){
     }
     loss /= next_token_probablities.size();
     return loss;    
+}
+
+void adam(int t, double beta1, double beta2){
+    adam_m.clear();
+    adam_v.clear();
+    adam_m.resize(t+1, vector<vector<double>> (grad[0].size(), vector<double>(grad[0][0].size(), 0)));
+    adam_v.resize(t+1, vector<vector<double>> (grad[0].size(), vector<double>(grad[0][0].size(), 0)));
+    for(int i = 1; i <= t; i++){
+        adam_m[i] = matrix_add(mat_scalar_mul(beta1, adam_m[i-1]), mat_scalar_mul(1-beta1, grad[i]));
+        vector<vector<double>> g2 = grad[i];
+        for(int j = 0; j < g2.size(); j++){
+            for(int k = 0; k < g2[0].size(); k++){
+                g2[j][k] *= g2[j][k];
+            }
+        }
+        adam_v[i] = matrix_add(mat_scalar_mul(beta2, adam_v[i-1]), mat_scalar_mul(1-beta2, g2));
+        vector<vector<double>> m_hat = mat_scalar_mul(1.0/(1.0-pow(beta1, i)), adam_m[i]), v_hat = mat_scalar_mul(1.0/(1.0-pow(beta2, i)), adam_v[i]);
+        vector<vector<double>> adam_contri(m_hat.size(), vector<double>(m_hat[0].size()));
+        for(int j = 0; j < adam_contri.size(); j++){
+            for(int k = 0; k < adam_contri[0].size(); k++){
+                adam_contri[j][k] = m_hat[j][k]/(sqrt(v_hat[j][k]) + epsilon);
+                adam_contri[j][k] *= eta[i][j][k];
+            }
+        }
+        theta[i] = matrix_add(theta[i-1], mat_scalar_mul(-1.0, adam_contri));
+    }
 }
 
 
