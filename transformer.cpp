@@ -2,8 +2,10 @@
 using namespace std;
 
 const double epsilon = 0.00000001;
+random_device rd;
+mt19937 gen(rd());
 
-//Lernable Parameters
+//Parameters
 vector<vector<vector<vector<double>>>> encoder_head_weights(3, vector<vector<vector<double>>>());
 vector<vector<vector<vector<double>>>> decoder_head_weights(3, vector<vector<vector<double>>>());
 vector<vector<vector<vector<double>>>> cross_head_weights(3, vector<vector<vector<double>>>());
@@ -14,7 +16,7 @@ vector<double> linear_bias;
 vector<vector<double>> linear_weights;
 vector<double> layer_norm_scale, layer_norm_shift;
 vector<vector<vector<double>>> adam_m, adam_v, grad, theta;
-double warmup_length, d_model;
+double warmup_length = 4000, d_model, dropout_probability = 0.1;
 
 
 //Linear Algebra
@@ -67,7 +69,7 @@ vector<vector<double>> matrix_add(vector<vector<double>> m1, vector<vector<doubl
 vector<vector<double>> mat_scalar_mul(double a, vector<vector<double>> m){
     for(int i = 0; i < m.size(); i++){
         for(int j = 0; j < m[0].size(); j++){
-            m[i][j] += a;
+            m[i][j] *= a;
         }
     }
     return m;
@@ -124,7 +126,7 @@ vector<double> softmax(vector<double> p){
     return res;
 }
 
-vector<vector<double>> self_attention(vector<vector<double>> X, vector<vector<vector<vector<double>>>> head_weights, int head){
+vector<vector<double>> self_attention(vector<vector<double>> X, vector<vector<vector<vector<double>>>> head_weights, int head, bool training){
     vector<vector<double>> Q = matmul(X, head_weights[0][head]);
     vector<vector<double>> K = matmul(X, head_weights[1][head]);
     vector<vector<double>> V = matmul(X, head_weights[2][head]);
@@ -139,11 +141,14 @@ vector<vector<double>> self_attention(vector<vector<double>> X, vector<vector<ve
         vector<double> attention_weights = softmax(QKT[i]);
         QKT[i] = attention_weights;
     }
+    if(training){
+        QKT = dropout(QKT);
+    }
     vector<vector<double>> attention_output = matmul(QKT, V);
     return attention_output;
 }
 
-vector<vector<double>> cross_attention(vector<vector<double>> X_encoder, vector<vector<double>> X_decoder, vector<vector<vector<vector<double>>>> head_weights, int head){
+vector<vector<double>> cross_attention(vector<vector<double>> X_encoder, vector<vector<double>> X_decoder, vector<vector<vector<vector<double>>>> head_weights, int head, bool training){
     vector<vector<double>> Q = matmul(X_decoder, head_weights[0][head]);
     vector<vector<double>> K = matmul(X_encoder, head_weights[1][head]);
     vector<vector<double>> V = matmul(X_encoder, head_weights[2][head]);
@@ -158,23 +163,26 @@ vector<vector<double>> cross_attention(vector<vector<double>> X_encoder, vector<
         vector<double> attention_weights = softmax(QKT[i]);
         QKT[i] = attention_weights;
     }
+    if(training){
+        QKT = dropout(QKT);
+    }
     vector<vector<double>> attention_output = matmul(QKT, V);
     return attention_output;
 }
 
-vector<vector<double>> multihead_attention(vector<vector<double>> X, vector<vector<vector<vector<double>>>> head_weights, int head_count, vector<vector<double>> Wo){
-    vector<vector<double>> output = self_attention(X,head_weights, 0);
+vector<vector<double>> multihead_attention(vector<vector<double>> X, vector<vector<vector<vector<double>>>> head_weights, int head_count, vector<vector<double>> Wo, bool training){
+    vector<vector<double>> output = self_attention(X,head_weights, 0, training);
     for(int head = 1; head < head_count; head++){
-        output = concat_matrix(output, self_attention(X, head_weights, head));
+        output = concat_matrix(output, self_attention(X, head_weights, head, training));
     }
     output = matmul(output, Wo);
     return output;
 }
 
-vector<vector<double>> multihead_cross_attention(vector<vector<double>> X_encoder, vector<vector<double>> X_decoder, vector<vector<vector<vector<double>>>> head_weights, int head_count, vector<vector<double>> Wo){
-    vector<vector<double>> output = cross_attention(X_encoder, X_decoder, head_weights, 0);
+vector<vector<double>> multihead_cross_attention(vector<vector<double>> X_encoder, vector<vector<double>> X_decoder, vector<vector<vector<vector<double>>>> head_weights, int head_count, vector<vector<double>> Wo, bool training){
+    vector<vector<double>> output = cross_attention(X_encoder, X_decoder, head_weights, 0, training);
     for(int head = 1; head < head_count; head++){
-        output = concat_matrix(output, cross_attention(X_encoder, X_decoder, head_weights, head));
+        output = concat_matrix(output, cross_attention(X_encoder, X_decoder, head_weights, head, training));
     }
     output = matmul(output, Wo);
     return output;
@@ -187,7 +195,18 @@ double ReLU(double x){
     return max(0.0, x);
 }
 
-vector<vector<double>> positional_encodings(vector<vector<double>> X, int d_model){
+vector<vector<double>> dropout(vector<vector<double>> X){
+    bernoulli_distribution dist(1-dropout_probability);
+    for(int i = 0; i < X.size(); i++){
+        for(int j = 0; j < X[0].size(); j++){
+            double x = dist(gen)*(1.0/(1.0-dropout_probability));
+            X[i][j] *= x;
+        }
+    }
+    return X;
+}
+
+vector<vector<double>> positional_encodings(vector<vector<double>> X, bool training){
     for(int i = 0; i < X.size(); i++){
         vector<double> x = X[i];
         for(int j = 0; j < x.size(); j++){
@@ -202,6 +221,9 @@ vector<vector<double>> positional_encodings(vector<vector<double>> X, int d_mode
         for(int j = 0; j < x.size(); j++){
             X[i][j] += x[j];
         }
+    }
+    if(training){
+        X = dropout(X);
     }
     return X;
 }
@@ -269,19 +291,32 @@ vector<vector<double>> feed_forward_network(vector<vector<double>> token, vector
     return output;
 }
 
-vector<vector<double>> transformer_encoder(vector<vector<double>> X, int d_model){
-    vector<vector<double>> output = positional_encodings(X, d_model);
-    output = sublayer_addition(output, multihead_attention(output,encoder_head_weights, 8, Wo[0]));
-    output = sublayer_addition(output, feed_forward_network(output, FFN_encoder_weights, FFN_encoder_biases));
+vector<vector<double>> transformer_encoder(vector<vector<double>> X, bool training){
+    vector<vector<double>> output = positional_encodings(X, training);
+    if(training){
+        output = sublayer_addition(output, dropout(multihead_attention(output,encoder_head_weights, 8, Wo[0], training)));
+        output = sublayer_addition(output, dropout(feed_forward_network(output, FFN_encoder_weights, FFN_encoder_biases)));
+    }
+    else{
+        output = sublayer_addition(output, multihead_attention(output,encoder_head_weights, 8, Wo[0], training));
+        output = sublayer_addition(output, feed_forward_network(output, FFN_encoder_weights, FFN_encoder_biases));
+    }
     return output;
 }
 
-vector<vector<double>> transformer_decoder(vector<vector<double>> X_decoder, vector<vector<double>> X_encoder, int d_model){
-    X_encoder = transformer_encoder(X_encoder, d_model);
-    vector<vector<double>> output = positional_encodings(X_decoder, d_model);
-    output = sublayer_addition(output, multihead_attention(output, decoder_head_weights, 8, Wo[1]));
-    output = sublayer_addition(output, multihead_cross_attention(X_encoder, output, cross_head_weights, 8, Wo[2]));
-    output = sublayer_addition(output, feed_forward_network(output, FFN_decoder_weights, FFN_decoder_biases));
+vector<vector<double>> transformer_decoder(vector<vector<double>> X_decoder, vector<vector<double>> X_encoder, bool training){
+    X_encoder = transformer_encoder(X_encoder, training);
+    vector<vector<double>> output = positional_encodings(X_decoder, training);
+    if(training){
+        output = sublayer_addition(output, dropout(multihead_attention(output, decoder_head_weights, 8, Wo[1], training)));
+        output = sublayer_addition(output, dropout(multihead_cross_attention(X_encoder, output, cross_head_weights, 8, Wo[2], training)));
+        output = sublayer_addition(output, dropout(feed_forward_network(output, FFN_decoder_weights, FFN_decoder_biases)));
+    }
+    else{
+        output = sublayer_addition(output, multihead_attention(output, decoder_head_weights, 8, Wo[1], training));
+        output = sublayer_addition(output, multihead_cross_attention(X_encoder, output, cross_head_weights, 8, Wo[2], training));
+        output = sublayer_addition(output, feed_forward_network(output, FFN_decoder_weights, FFN_decoder_biases));
+    }
     output = matmul(output, linear_weights);
     for(int i = 0; i < output.size(); i++){
         vector<double> v = vec_add(output[i], linear_bias);
@@ -325,7 +360,6 @@ void adam(int i, double beta1, double beta2){
     theta[i] = matrix_add(theta[i-1], mat_scalar_mul(-1.0, adam_contri));
 }
 
-
 //Main Program
 vector<vector<double>> input_matrix(int x, int y){
     vector<vector<double>> in(x, vector<double>(y));
@@ -351,8 +385,6 @@ int main(){
     cin>>x>>y;
     vector<vector<double>> a = input_matrix(x,y), b = input_matrix(y,x);
     vector<vector<double>> res = matmul(a,b);
-    print_mat(matrix_transpose(res));
-    print_mat(a);
     return 0;
 }
 
