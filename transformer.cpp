@@ -16,8 +16,18 @@ vector<double> linear_bias;
 vector<vector<double>> linear_weights;
 vector<double> layer_norm_scale, layer_norm_shift;
 vector<vector<vector<double>>> adam_m, adam_v, grad, theta;
-double warmup_length = 4000, d_model, dropout_probability = 0.1;
 
+struct hyperparameters{
+    double warmup_length = 4000;
+    double d_model = 64;
+    double dropout_probability = 0.1;
+    double beta1 = 0.9;
+    double beta2 = 0.98;
+    double alpha = 0.6;
+    int beam_size = 4;
+};
+
+hyperparameters hp;
 
 //Linear Algebra
 vector<double> vec_add(vector<double> a, vector<double> b){
@@ -53,13 +63,13 @@ vector<vector<double>> matrix_transpose(vector<vector<double>> m){
 }
 
 vector<vector<double>> matrix_add(vector<vector<double>> m1, vector<vector<double>> m2){
-    if(m1.size() != m2.size() && m1[0].size() != m2[0].size()){
+    if(m1.size() != m2.size() || m1[0].size() != m2[0].size()){
         cout<<"Invalid shapes"<<endl;
         return {{-1}};
     }
     vector<vector<double>> res(m1.size(), vector<double>(m1[0].size(), 0));
     for(int i = 0; i < m1.size(); i++){
-        for(int j = 0; j < m2.size(); j++){
+        for(int j = 0; j < m2[i].size(); j++){
             res[i][j] = m1[i][j] + m2[i][j];
         }
     }
@@ -176,6 +186,9 @@ vector<vector<double>> multihead_attention(vector<vector<double>> X, vector<vect
         output = concat_matrix(output, self_attention(X, head_weights, head, training));
     }
     output = matmul(output, Wo);
+    if(training){
+        output = dropout(output);
+    }
     return output;
 }
 
@@ -185,6 +198,9 @@ vector<vector<double>> multihead_cross_attention(vector<vector<double>> X_encode
         output = concat_matrix(output, cross_attention(X_encoder, X_decoder, head_weights, head, training));
     }
     output = matmul(output, Wo);
+    if(training){
+        output = dropout(output);
+    }
     return output;
 }
 
@@ -196,10 +212,10 @@ double ReLU(double x){
 }
 
 vector<vector<double>> dropout(vector<vector<double>> X){
-    bernoulli_distribution dist(1-dropout_probability);
+    bernoulli_distribution dist(1-hp.dropout_probability);
     for(int i = 0; i < X.size(); i++){
         for(int j = 0; j < X[0].size(); j++){
-            double x = dist(gen)*(1.0/(1.0-dropout_probability));
+            double x = dist(gen)*(1.0/(1.0-hp.dropout_probability));
             X[i][j] *= x;
         }
     }
@@ -210,7 +226,7 @@ vector<vector<double>> positional_encodings(vector<vector<double>> X, bool train
     for(int i = 0; i < X.size(); i++){
         vector<double> x = X[i];
         for(int j = 0; j < x.size(); j++){
-            double theta = double(i)/pow(10000.0, double(2.0*(j/2)/d_model));
+            double theta = double(i)/pow(10000.0, double(2.0*(j/2)/hp.d_model));
             if(j % 2 == 0){
                 x[j] = sin(theta);
             }
@@ -339,17 +355,20 @@ double cross_entropy_loss(vector<double> next_token_probablities){
     return loss;    
 }
 
-void adam(int i, double beta1, double beta2){
-    double eta = pow(d_model, -0.5)*min(pow(i, -0.5), i*pow(warmup_length,-1.5));
-    adam_m[i] = matrix_add(mat_scalar_mul(beta1, adam_m[i-1]), mat_scalar_mul(1-beta1, grad[i]));
+void adam(int i){
+    if(i == 0){
+        return;
+    }
+    double eta = pow(hp.d_model, -0.5)*min(pow(i, -0.5), i*pow(hp.warmup_length,-1.5));
+    adam_m[i] = matrix_add(mat_scalar_mul(hp.beta1, adam_m[i-1]), mat_scalar_mul(1-hp.beta1, grad[i]));
     vector<vector<double>> g2 = grad[i];
     for(int j = 0; j < g2.size(); j++){
         for(int k = 0; k < g2[0].size(); k++){
             g2[j][k] *= g2[j][k];
         }
     }
-    adam_v[i] = matrix_add(mat_scalar_mul(beta2, adam_v[i-1]), mat_scalar_mul(1-beta2, g2));
-    vector<vector<double>> m_hat = mat_scalar_mul(1.0/(1.0-pow(beta1, i)), adam_m[i]), v_hat = mat_scalar_mul(1.0/(1.0-pow(beta2, i)), adam_v[i]);
+    adam_v[i] = matrix_add(mat_scalar_mul(hp.beta2, adam_v[i-1]), mat_scalar_mul(1-hp.beta2, g2));
+    vector<vector<double>> m_hat = mat_scalar_mul(1.0/(1.0-pow(hp.beta1, i)), adam_m[i]), v_hat = mat_scalar_mul(1.0/(1.0-pow(hp.beta2, i)), adam_v[i]);
     vector<vector<double>> adam_contri(m_hat.size(), vector<double>(m_hat[0].size()));
     for(int j = 0; j < adam_contri.size(); j++){
         for(int k = 0; k < adam_contri[0].size(); k++){
@@ -358,6 +377,84 @@ void adam(int i, double beta1, double beta2){
         }
     }
     theta[i] = matrix_add(theta[i-1], mat_scalar_mul(-1.0, adam_contri));
+}
+
+double length_penalty(vector<double> token_probability){
+    double p_seq = 0;
+    for(auto i : token_probability){
+        double p = log(i);
+        p_seq += p;
+    }
+    double score = p_seq/pow(((token_probability.size() + 5.0)/6.0), hp.alpha);
+    return score; 
+}
+
+vector<pair<int,double>> beam(int token_id, map<int, vector<pair<int,double>>> next_token_probabilities){
+    //map.first = current token id, map.second = vector of form int, double where int = next token id, double = probability
+    //Using id = 0 to denote nothing aka blank token. This gives us first token probabilities. 
+    vector<pair<int,double>> prob = next_token_probabilities[token_id]; 
+    sort(prob.begin(), prob.end(), [](auto &a, auto&b){
+        return a.second > b.second;
+    });
+    vector<pair<int, double>> res;
+    for(int i = 0; i < min(hp.beam_size, int(prob.size())); i++){
+        res.push_back(prob[i]);
+    }
+    return res;
+}
+
+vector<pair<vector<int>, vector<double>>> beam_search(map<int, vector<pair<int,double>>> next_token_probabilities, int eos, int mx_len){
+    next_token_probabilities[eos] = {{-1, 0.0}};
+    vector<pair<int, double>> init = beam(0, next_token_probabilities);
+    vector<pair<vector<int>, vector<double>>> prefix(hp.beam_size);
+    for(int i = 0; i < hp.beam_size; i++){
+        prefix[i] = {{init[i].first}, {init[i].second}};
+    }
+    int prune = hp.beam_size;
+    while(prune){
+        vector<vector<pair<int,double>>> candidates(hp.beam_size);
+        for(int i = 0; i < hp.beam_size; i++){
+            candidates[i] = beam(init[i].first, next_token_probabilities);
+        }
+        vector<vector<double>> scores;
+        for(int i = 0; i < hp.beam_size; i++){
+            vector<double> pref_prob = prefix[i].second;
+            for(int j = 0; j < hp.beam_size; j++){
+                pref_prob.push_back(candidates[i][j].second);
+                scores[i][j] = length_penalty(pref_prob);
+            }
+            pref_prob.pop_back();
+        }
+        vector<pair<pair<int,int>, double>> sc;
+        for(int i = 0; i < hp.beam_size; i++){
+            for(int j = 0; j < hp.beam_size; j++){
+                sc.push_back({{i,j}, scores[i][j]});
+            }
+        }
+        for(int i = 0; i < hp.beam_size; i++){
+            double scr = length_penalty(prefix[i].second);
+            sc.push_back({{i,-1}, scr});
+        }
+        sort(sc.begin(), sc.end(), [](auto& a, auto& b){
+            a.second > b.second;
+        });
+        vector<pair<vector<int>, vector<double>>> new_prefix(hp.beam_size);
+        for(int i = 0; i < hp.beam_size; i++){
+            pair<int,int> idx = sc[i].first;
+            vector<int> pref_token = prefix[i].first;
+            vector<double> pref_prob = prefix[i].second;
+            if(idx.second != -1){
+                pref_token.push_back(candidates[idx.first][idx.second].first);
+                pref_prob.push_back(candidates[idx.first][idx.second].second);
+            }
+            if(pref_token.size() == mx_len || pref_token.back() == eos){
+                prune--;
+            }
+            new_prefix.push_back({pref_token, pref_prob});
+        }
+        prefix = new_prefix;
+    }
+    return prefix;
 }
 
 //Main Program
