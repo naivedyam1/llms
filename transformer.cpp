@@ -2,6 +2,7 @@
 using namespace std;
 
 const double epsilon = 0.00000001;
+const double inf = numeric_limits<double>::infinity();
 random_device rd;
 mt19937 gen(rd());
 
@@ -125,11 +126,15 @@ vector<vector<double>> concat_matrix(vector<vector<double>> a, vector<vector<dou
 
 //Attention Mechanism
 vector<double> softmax(vector<double> p){
+    double mx = *max_element(p.begin(), p.end());
+    for(auto& i : p){
+        i -= mx;
+    }
     vector<double> res;
     for(auto i : p){
         res.push_back(exp(i));
     }
-    double sum = accumulate(res.begin(), res.end(), 0.0);
+    double sum = accumulate(res.begin(), res.end(), 0);
     for(int i = 0; i < res.size(); i++){
         res[i] /= sum;
     }
@@ -209,6 +214,19 @@ vector<vector<double>> multihead_cross_attention(vector<vector<double>> X_encode
 //Transformer Architecture
 double ReLU(double x){
     return max(0.0, x);
+}
+
+void process_batch(vector<vector<vector<double>>>& batch){
+    size_t mx = 0;
+    for(auto &i : batch){
+        mx = max(mx, i.size());
+    }
+    vector<double> pad = vector<double>(batch[0][0].size(), 0);
+    for(int i = 0; i < batch.size(); i++){
+        while(batch[i].size() < mx){
+            batch[i].push_back(pad);
+        }
+    }
 }
 
 vector<vector<double>> dropout(vector<vector<double>> X){
@@ -414,9 +432,9 @@ vector<pair<vector<int>, vector<double>>> beam_search(map<int, vector<pair<int,d
     while(prune){
         vector<vector<pair<int,double>>> candidates(hp.beam_size);
         for(int i = 0; i < hp.beam_size; i++){
-            candidates[i] = beam(init[i].first, next_token_probabilities);
+            candidates[i] = beam(prefix[i].first.back(), next_token_probabilities);
         }
-        vector<vector<double>> scores;
+        vector<vector<double>> scores(hp.beam_size, vector<double>(hp.beam_size));
         for(int i = 0; i < hp.beam_size; i++){
             vector<double> pref_prob = prefix[i].second;
             for(int j = 0; j < hp.beam_size; j++){
@@ -436,13 +454,13 @@ vector<pair<vector<int>, vector<double>>> beam_search(map<int, vector<pair<int,d
             sc.push_back({{i,-1}, scr});
         }
         sort(sc.begin(), sc.end(), [](auto& a, auto& b){
-            a.second > b.second;
+            return a.second > b.second;
         });
-        vector<pair<vector<int>, vector<double>>> new_prefix(hp.beam_size);
+        vector<pair<vector<int>, vector<double>>> new_prefix;
         for(int i = 0; i < hp.beam_size; i++){
             pair<int,int> idx = sc[i].first;
-            vector<int> pref_token = prefix[i].first;
-            vector<double> pref_prob = prefix[i].second;
+            vector<int> pref_token = prefix[idx.first].first;
+            vector<double> pref_prob = prefix[idx.first].second;
             if(idx.second != -1){
                 pref_token.push_back(candidates[idx.first][idx.second].first);
                 pref_prob.push_back(candidates[idx.first][idx.second].second);
